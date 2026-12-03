@@ -32,16 +32,23 @@ public:
   SPSCQueue& operator=(SPSCQueue& right) = delete;
 
   bool try_push(const T& item) {
-    size_t tail = tail_.load(std::memory_order_acquire);
-    size_t head = head_.load(std::memory_order_acquire);
-    if (tail - head == capacity_) {
-      return false;
+    return try_emplace(item);
+  }
+
+  bool try_push(T&& item) {
+    return try_emplace(std::forward<T>(item));
+  }
+
+  void push(const T& item) {
+    while (!try_emplace(item)) {
+      _mm_pause();
     }
-
-    queue[tail_ & idxMask] = item;
-    tail_.store(tail + 1, std::memory_order_release);
-
-    return true;
+  }
+ 
+  void push(T&& item) {
+    while (!try_emplace(std::forward<T>(item))) {
+      _mm_pause();
+    }
   }
 
   template<typename... Args>
@@ -51,15 +58,11 @@ public:
     if (tail - head == capacity_) {
       return false;
     }
-    new (&queue[tail]) T(std::forward<Args>(args)...);
-    tail_.store(tail + 1, std::memory_order_release);
-    return true;
-  }
 
-  void push(const T& item) {
-    while (!try_push(item)) {
-      _mm_pause();
-    }
+    size_t idx = tail & idxMask;
+    new (&queue[idx]) T(std::forward<Args>(args)...);
+    tail_.fetch_add(1, std::memory_order_release);
+    return true;
   }
 
   bool try_pop(T& out) {
@@ -69,8 +72,11 @@ public:
       return false;
     }
 
-    out = std::move(queue[head & idxMask]);
-    head_.store(head + 1, std::memory_order_release);
+    size_t idx = head & idxMask;
+
+    out = std::move(queue[idx]);
+    std::destroy_at(&queue[idx]);
+    head_.fetch_add(1, std::memory_order_release);
     return true;
   }
 
@@ -80,8 +86,9 @@ public:
     if (head == tail) {
       return nullptr;
     }
+    size_t idx = head & idxMask;
 
-    return queue + (head & idxMask);
+    return queue + (idx);
   }
 
   void pop() {
@@ -91,8 +98,10 @@ public:
       return;
     }
 
-    std::destroy_at(&queue[head]);
-    head_.store(head + 1, std::memory_order_release);
+    size_t idx = head & idxMask;
+
+    std::destroy_at(&queue[idx]);
+    head_.fetch_add(1, std::memory_order_release);
   }
 
   size_t size() { return tail_.load(std::memory_order_acquire) - head_.load(std::memory_order_acquire); }
