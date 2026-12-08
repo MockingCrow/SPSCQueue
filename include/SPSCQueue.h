@@ -1,8 +1,10 @@
+#include <bit>
 #include <stddef.h>
 #include <memory>
 #include <atomic>
-#include <new>
+#include <limits>
 #include <immintrin.h>
+#include <stdexcept>
 
 template<typename T, typename Allocator = std::allocator<T>>
 class SPSCQueue {
@@ -12,12 +14,14 @@ public:
       capacity_ = 1;
     }
 
-    if ((capacity_ & 1) == 1) {
-      capacity_++;
+    constexpr size_t maxValidCapacity = size_t{1} << (std::numeric_limits<size_t>::digits - 1);
+    if (capacity_ > maxValidCapacity) {
+      throw std::length_error("Requested capacity of queue is larger than supported");
     }
 
-    idxMask = capacity_ - 1;
+    capacity_ = std::bit_ceil(capacity_);
 
+    idxMask = capacity_ - 1;
     queue = allocator_.allocate(sizeof(T) * capacity_);
   }
 
@@ -53,55 +57,72 @@ public:
 
   template<typename... Args>
   bool try_emplace(Args&&... args) {
-    size_t tail = tail_.load(std::memory_order_acquire);
-    size_t head = head_.load(std::memory_order_acquire);
+    size_t tail = tail_.load(std::memory_order_relaxed);
+    size_t head = producer.head_cache;
     if (tail - head == capacity_) {
-      return false;
+      head = head_.load(std::memory_order_acquire);
+      producer.head_cache = head;
+      if (tail - head == capacity_) {
+        return false;
+      }
     }
 
     size_t idx = tail & idxMask;
     new (&queue[idx]) T(std::forward<Args>(args)...);
-    tail_.fetch_add(1, std::memory_order_release);
+    tail_.store(tail + 1, std::memory_order_release);
     return true;
   }
 
   bool try_pop(T& out) {
-    size_t tail = tail_.load(std::memory_order_acquire);
-    size_t head = head_.load(std::memory_order_acquire);
+    size_t head = head_.load(std::memory_order_relaxed);
+    size_t tail = consumer.tail_cache;
     if (tail == head) {
-      return false;
+      tail = tail_.load(std::memory_order_acquire);
+      consumer.tail_cache = tail;
+      if (tail == head) {
+        return false;
+      }
     }
 
     size_t idx = head & idxMask;
 
     out = std::move(queue[idx]);
     std::destroy_at(&queue[idx]);
-    head_.fetch_add(1, std::memory_order_release);
+    head_.store(head + 1, std::memory_order_release);
     return true;
   }
 
   T* front() {
-    size_t tail = tail_.load(std::memory_order_acquire);
-    size_t head = head_.load(std::memory_order_acquire);
+    size_t head = head_.load(std::memory_order_relaxed);
+    size_t tail = consumer.tail_cache;
     if (head == tail) {
-      return nullptr;
+      tail = tail_.load(std::memory_order_acquire);
+      consumer.tail_cache = tail;
+      if (head == tail) {
+        return nullptr;
+      }
     }
+
     size_t idx = head & idxMask;
 
     return queue + (idx);
   }
 
   void pop() {
-    size_t tail = tail_.load(std::memory_order_acquire);
-    size_t head = head_.load(std::memory_order_acquire);
-    if (tail == head) {
-      return;
+    size_t head = head_.load(std::memory_order_relaxed);
+    size_t tail = consumer.tail_cache;
+    if (head == tail) {
+      tail = tail_.load(std::memory_order_acquire);
+      consumer.tail_cache = tail;
+      if (head == tail) {
+        return;
+      }
     }
 
     size_t idx = head & idxMask;
 
     std::destroy_at(&queue[idx]);
-    head_.fetch_add(1, std::memory_order_release);
+    head_.store(head + 1, std::memory_order_release);
   }
 
   size_t size() { return tail_.load(std::memory_order_acquire) - head_.load(std::memory_order_acquire); }
@@ -114,11 +135,20 @@ public:
 
 private:
   size_t capacity_ = 0;
-  std::atomic<size_t> head_ = 0;
-  std::atomic<size_t> tail_ = 0;
   Allocator allocator_;
-
   T* queue = nullptr;
-
   size_t idxMask = 0;
+
+  struct alignas(64) Producer {
+    size_t head_cache = 0;
+  };
+
+  struct alignas(64) Consumer {
+    size_t tail_cache = 0;
+  };
+
+  Producer producer;
+  Consumer consumer;
+  alignas(64) std::atomic<size_t> head_ = 0;
+  alignas(64) std::atomic<size_t> tail_ = 0;
 };

@@ -1,7 +1,12 @@
 #include <chrono>
 #include <iostream>
+#include <ostream>
+#include <type_traits>
+#include <random>
+#include <ranges>
 #include <thread>
 #include <barrier>
+#include <algorithm>
 
 #include <rigtorp/SPSCQueue.h>
 #include "SPSCQueue.h"
@@ -12,41 +17,53 @@ using Microseconds = std::chrono::duration<double, std::micro>;
 using Milliseconds = std::chrono::duration<double, std::milli>;
 using Seconds = std::chrono::duration<double>;
 
+template<typename WorkA, typename WorkB>
+Nanoseconds measure_work(WorkA workA, WorkB workB) {
+  Clock::time_point start{};
+  Clock::time_point finish{};
+  std::barrier start_barrier(2, [&]() {
+    start = Clock::now();
+  });
+  std::barrier finish_barrier(2, [&]() {
+    finish = Clock::now();
+  });
+
+  auto runner = [&](auto&& work) {
+    work();
+    start_barrier.arrive_and_wait();
+    work();
+    finish_barrier.arrive_and_wait();
+  };
+
+  std::thread threadA(runner, workA);
+  std::thread threadB(runner, workB);
+
+  threadA.join();
+  threadB.join();
+
+  return Nanoseconds(finish - start);
+}
+
+
 template<typename Queue>
 double test_throughput(const size_t capacity, const uint64_t N) {
   Queue q(capacity);
 
-  Clock::time_point start;
-  std::barrier start_barrier(3, [&]() {
-    start = Clock::now();
-  });
-
-  auto consumer = std::thread([&] {
-    start_barrier.arrive_and_wait();
-
+  auto consumer = [&] {
     for (uint64_t i = 0; i < N; ++i) {
       int value;
       while (!q.try_pop(value)) {}
     }
-  });
+  };
 
-  auto producer = std::thread([&] {
-    start_barrier.arrive_and_wait();
-
+  auto producer = [&] {
     for (uint64_t i = 0; i < N; ++i) {
       q.push(i);
     }
-  });
+  };
 
-  start_barrier.arrive_and_wait();
-
-  producer.join();
-  consumer.join();
-
-  auto end = Clock::now();
-  auto totaltime = end - start;
-  const double seconds = std::chrono::duration<double>(totaltime).count();
-  const double Mops_s = (static_cast<double>(N) / seconds) / 1'000'000;
+  const Nanoseconds elapsed = measure_work(consumer, producer);
+  const double Mops_s = (static_cast<double>(N) / Seconds(elapsed).count()) / 1'000'000;
 
   return Mops_s;
 }
@@ -56,114 +73,161 @@ Nanoseconds test_hot_latency(const size_t capacity, const uint64_t N) {
   Queue q1(capacity);
   Queue q2(capacity);
 
-  Clock::time_point start;
-  std::barrier start_barrier(3, [&]() {
-    start = Clock::now();
-  });
-
-  auto threadA = std::thread([&] {
-    start_barrier.arrive_and_wait();
-
+  auto consumer = [&]() {
     for (uint64_t i = 0; i < N; ++i) {
       q1.push(i);
       int temp;
       while (!q2.try_pop(temp)) {}
     }
-  });
+  };
 
-  auto threadB = std::thread([&] {
-    start_barrier.arrive_and_wait();
-
+  auto producer = [&]() {
     for (uint64_t i = 0; i < N; ++i) {
       int temp;
       while(!q1.try_pop(temp)) {}
       q2.push(i);
     }
-  });
+  };
 
-  start_barrier.arrive_and_wait();
-
-  threadA.join();
-  threadB.join();
-
-  auto end = Clock::now();
-  return Nanoseconds(end - start) / static_cast<double>(N);
+  const Nanoseconds elapsed = measure_work(consumer, producer);
+  return elapsed / static_cast<double>(N);
 }
 
-template<typename Queue>
+template<typename queue>
 Nanoseconds test_cold_latency(size_t num_pairs = 262'144, size_t rounds = 4) {
   constexpr size_t capacity = 8;
-  std::vector<std::unique_ptr<Queue>> requests;
-  std::vector<std::unique_ptr<Queue>> responses;
+  std::vector<std::unique_ptr<queue>> requests;
+  std::vector<std::unique_ptr<queue>> responses;
   requests.reserve(num_pairs);
   responses.reserve(num_pairs);
 
   for (int i = 0; i < num_pairs; i++) {
-    requests.push_back(std::make_unique<Queue>(capacity));
-    responses.push_back(std::make_unique<Queue>(capacity));
+    requests.push_back(std::make_unique<queue>(capacity));
+    responses.push_back(std::make_unique<queue>(capacity));
   }
 
-  Clock::time_point start;
-  std::barrier start_barrier(3, [&]() {
-    start = Clock::now();
-  });
-
-  auto threadA = std::thread([&] {
-    auto run = [&]() {
-      for (int i = 0; i < rounds; i++) {
-        for (int qidx = 0; qidx < num_pairs; qidx++) {
-          int temp;
-          (*requests[qidx]).push(qidx);
-          while (!(*responses[qidx]).try_pop(temp)) {}
-        }
+  auto requester = [&]() {
+    for (int i = 0; i < rounds; i++) {
+      for (int qidx = 0; qidx < num_pairs; qidx++) {
+        int temp;
+        (*requests[qidx]).push(qidx);
+        while (!(*responses[qidx]).try_pop(temp)) {}
       }
-    };
+    }
+  };
 
-    run();
-    start_barrier.arrive_and_wait();
-    run();
-  });
-
-  auto threadB = std::thread([&] {
-    auto run = [&]() {
-      for (int i = 0; i < rounds; i++) {
-        for (int qidx = 0; qidx < num_pairs; qidx++) {
-          int temp;
-          while (!(*requests[qidx]).try_pop(temp)) {}
-          (*responses[qidx]).push(qidx);
-        }
+  auto responder = [&]() {
+    for (int i = 0; i < rounds; i++) {
+      for (int qidx = 0; qidx < num_pairs; qidx++) {
+        int temp;
+        while (!(*requests[qidx]).try_pop(temp)) {}
+        (*responses[qidx]).push(qidx);
       }
-    };
+    }
+  };
 
-    run();
-    start_barrier.arrive_and_wait();
-    run();
-  });
+  const Nanoseconds elapsed = measure_work(requester, responder);
+  return elapsed / static_cast<double>(num_pairs * rounds);
+}
 
-  start_barrier.arrive_and_wait();
+template<typename Unit>
+struct Results {
+  Unit median{};
+  Unit minimum{};
+  Unit maximum{};
+};
 
-  threadA.join();
-  threadB.join();
+template<typename Unit>
+std::ostream& operator<<(std::ostream& os, const Results<Unit>& r) {
+  os << "Median:" << r.median << " Minimum:" << r.minimum << " Maximum:" << r.maximum << "\n";
+  return os;
+}
 
-  auto end = Clock::now();
-  return Nanoseconds(end - start) / (rounds * num_pairs);
+template<typename Unit>
+Results<Unit> summarize(std::vector<Unit> samples) {
+  if (samples.empty()) {
+    throw std::invalid_argument("Cannot summarize zero samples");
+  }
+
+  // Sort a copy, preserving the original trial order.
+  std::sort(samples.begin(), samples.end());
+
+  const size_t n = samples.size();
+
+  const Unit median =
+      n % 2 != 0
+          ? samples[n / 2]
+          : samples[n / 2 - 1] + (samples[n / 2] - samples[n / 2 - 1]) / 2.0;
+
+  return {median, samples.front(), samples.back()};
+}
+
+template<typename TestA, typename TestB>
+auto run(TestA testA, TestB testB, int num_trials) {
+  using Unit = std::remove_cvref_t<decltype(testA())>;
+  using OtherUnit = std::remove_cvref_t<decltype(testB())>;
+  static_assert(
+      std::is_same_v<Unit, OtherUnit>,
+      "Both tests must return the same type");
+
+  std::vector<Unit> a_trials(num_trials);
+  std::vector<Unit> b_trials(num_trials);
+
+  for (int i = 0; i < num_trials; i++) {
+    if (i % 2) {
+      a_trials[i] = testA();
+      b_trials[i] = testB();
+    }
+    else {
+      b_trials[i] = testB();
+      a_trials[i] = testA();
+    }
+  }
+
+  return std::pair{
+      summarize(std::move(a_trials)),
+      summarize(std::move(b_trials))
+  };
 }
 
 int main() {
-  constexpr uint64_t MANY = 50'000'000;
-  constexpr uint64_t LESS = 2'000'000;
-  size_t queue_capacity = 65'536;
-  size_t unbounded_queue_capacity = 2'000'000;
+  constexpr uint64_t MANY = 1ULL << 26;
+  constexpr uint64_t LESS = 1ULL << 21;
+  constexpr int TRIALS = 10;
+  constexpr int COLD_ROUNDS = 4;
+  size_t queue_capacity = 1ULL << 16;
+  size_t unbounded_queue_capacity = 1ULL << 21;
 
-  std::cout << "--------------- MY QUEUE ---------------\n";
-  std::cout << "MyQueue Bounded Throughput: " << test_throughput<SPSCQueue<int>>(queue_capacity, MANY) << "Mops/s\n";
-  std::cout << "MyQueue Unbounded Throughput: " << test_throughput<SPSCQueue<int>>(unbounded_queue_capacity, LESS) << "Mops/s\n";
-  std::cout << "MyQueue Hot Latency: " << test_hot_latency<SPSCQueue<int>>(queue_capacity, LESS) << "\n";
-  std::cout << "MyQueue Cold Latency: " << test_cold_latency<SPSCQueue<int>>(queue_capacity, 4) << "\n";
 
-  std::cout << "--------------- RIGTORP ---------------\n";
-  std::cout << "Rigtorp Bounded Throughput: " << test_throughput<rigtorp::SPSCQueue<int>>(queue_capacity, MANY) << "Mops/s\n";
-  std::cout << "Rigtorp Unbounded Throughput: " << test_throughput<rigtorp::SPSCQueue<int>>(unbounded_queue_capacity, LESS) << "Mops/s\n";
-  std::cout << "Rigtorp Hot Latency: " << test_hot_latency<rigtorp::SPSCQueue<int>>(queue_capacity, LESS) << "\n";
-  std::cout << "Rigtorp Cold Latency: " << test_cold_latency<rigtorp::SPSCQueue<int>>(queue_capacity, 4) << "\n";
+  auto my_bounded_throughput = [&]() { return test_throughput<SPSCQueue<int>>(queue_capacity, MANY); };
+  auto rig_bounded_throughput = [&]() { return test_throughput<rigtorp::SPSCQueue<int>>(queue_capacity, MANY); };
+  auto [my_throughput_res, rig_throughput_res] = run(my_bounded_throughput, rig_bounded_throughput, TRIALS);
+
+  auto my_unbounded_throughput = [&]() { return test_throughput<SPSCQueue<int>>(unbounded_queue_capacity, LESS); };
+  auto rig_unbounded_throughput = [&]() { return test_throughput<rigtorp::SPSCQueue<int>>(unbounded_queue_capacity, LESS); };
+  auto [my_bound_res, rig_bound_res] = run(my_unbounded_throughput, rig_unbounded_throughput, TRIALS);
+
+  auto my_hot = [&]() { return test_hot_latency<SPSCQueue<int>>(queue_capacity, LESS); };
+  auto rig_hot = [&]() { return test_hot_latency<rigtorp::SPSCQueue<int>>(queue_capacity, LESS); };
+  auto [my_hot_res, rig_hot_res] = run(my_hot, rig_hot, TRIALS);
+
+  auto my_cold = [&]() { return test_cold_latency<SPSCQueue<int>>(queue_capacity, COLD_ROUNDS); };
+  auto rig_cold = [&]() { return test_cold_latency<rigtorp::SPSCQueue<int>>(queue_capacity, COLD_ROUNDS); };
+  auto [my_cold_res, rig_cold_res] = run(my_cold, rig_cold, TRIALS);
+
+  std::cout << "MyQueue Bounded Throughput (Millions of Ops per Second): " << my_throughput_res;
+  std::cout << "Rigtorp Bounded Throughput (Millions of Ops per Second): " << rig_throughput_res;
+  std::cout << "\n";
+
+  std::cout << "MyQueue Unbounded Throughput (Millions of Ops per Second): " << my_bound_res;
+  std::cout << "Rigtorp Unbounded Throughput (Millions of Ops per Second): " << rig_bound_res;
+  std::cout << "\n";
+
+  std::cout << "MyQueue Hot Latency: " << my_hot_res;
+  std::cout << "Rigtorp Hot Latency: " << rig_hot_res;
+  std::cout << "\n";
+
+  std::cout << "MyQueue Cold Latency: " << my_cold_res;
+  std::cout << "Rigtorp Cold Latency: " << rig_cold_res;
+  std::cout << "\n";
 }
