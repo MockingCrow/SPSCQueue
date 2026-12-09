@@ -22,18 +22,18 @@ public:
     capacity_ = std::bit_ceil(capacity_);
 
     idxMask = capacity_ - 1;
-    queue = allocator_.allocate(sizeof(T) * capacity_);
+    queue = allocator_.allocate(capacity_);
   }
 
   ~SPSCQueue() {
     while(front()) {
       pop();
     }
-    allocator_.deallocate(queue, sizeof(T) * capacity_);
+    allocator_.deallocate(queue, capacity_);
   }
 
-  SPSCQueue(SPSCQueue& other) = delete;
-  SPSCQueue& operator=(SPSCQueue& right) = delete;
+  SPSCQueue(const SPSCQueue& other) = delete;
+  SPSCQueue& operator=(const SPSCQueue& right) = delete;
 
   bool try_push(const T& item) {
     return try_emplace(item);
@@ -44,15 +44,26 @@ public:
   }
 
   void push(const T& item) {
-    while (!try_emplace(item)) {
-      _mm_pause();
-    }
+    emplace(item);
   }
  
   void push(T&& item) {
-    while (!try_emplace(std::forward<T>(item))) {
-      _mm_pause();
+    emplace(std::forward<T>(item));
+  }
+
+  template<typename... Args>
+  bool emplace(Args&&... args) {
+    size_t tail = tail_.load(std::memory_order_relaxed);
+    size_t head = producer.head_cache;
+    while (tail - head == capacity_) {
+      head = head_.load(std::memory_order_acquire);
+      producer.head_cache = head;
     }
+
+    size_t idx = tail & idxMask;
+    std::construct_at(&queue[idx], std::forward<Args>(args)...);
+    tail_.store(tail + 1, std::memory_order_release);
+    return true;
   }
 
   template<typename... Args>
@@ -68,7 +79,7 @@ public:
     }
 
     size_t idx = tail & idxMask;
-    new (&queue[idx]) T(std::forward<Args>(args)...);
+    std::construct_at(&queue[idx], std::forward<Args>(args)...);
     tail_.store(tail + 1, std::memory_order_release);
     return true;
   }
@@ -140,7 +151,10 @@ private:
   size_t idxMask = 0;
 
   struct alignas(64) Producer {
+    size_t tail = 0;
     size_t head_cache = 0;
+    size_t capacity = 0;
+    T* queue = nullptr;
   };
 
   struct alignas(64) Consumer {
