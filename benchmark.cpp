@@ -43,6 +43,7 @@ void pinThread(int cpu) {
 template<typename Producer, typename Consumer>
 int64_t measure_work(int cpu1, int cpu2, Producer&& producer, Consumer&& consumer) {
   std::atomic<bool> consumerReady{false};
+  std::atomic<bool> consumerDone{false};
   std::atomic<bool> go{false};
 
   auto consumer_thread = std::thread([&] {
@@ -51,6 +52,7 @@ int64_t measure_work(int cpu1, int cpu2, Producer&& producer, Consumer&& consume
     while (!go.load(std::memory_order_acquire)) {}
 
     consumer();
+    consumerDone.store(true, std::memory_order_release);
   });
 
 
@@ -60,9 +62,10 @@ int64_t measure_work(int cpu1, int cpu2, Producer&& producer, Consumer&& consume
   auto start = Clock::now();
   go.store(true, std::memory_order_release);
   producer();
+  while (!consumerDone.load(std::memory_order_acquire)) {}
+  auto finish = Clock::now();
 
   consumer_thread.join();
-  auto finish = Clock::now();
   return Nanoseconds(finish - start).count();
 }
 
@@ -303,6 +306,116 @@ int main([[maybe_unused]] int argv, [[maybe_unused]] char* argc[]) {
           throw std::runtime_error("cold test");
         }
         q.pop();
+      };
+
+      auto push = [&](rigtorp::SPSCQueue<int>& q, int value) {
+        q.emplace(value);
+      };
+      return runCold(cpu1, cpu2, NUM_PAIRS, COLD_ROUNDS, 
+                     []{return std::make_unique<rigtorp::SPSCQueue<int>>(8);},
+                     pop, push);
+    }
+  });
+
+  benchmarks.push_back({
+    "mockingcrow (try_pop)",
+    [&](size_t capacity, int64_t iters) {
+      SPSCQueue<int> q(capacity);
+
+      auto producer = [&](int64_t i) {
+        q.emplace(static_cast<int>(i));
+      };
+
+      auto consumer = [&](int expected) {
+        int val;
+        while (!q.try_pop(val)) {}
+        if (val != expected) {
+          throw std::runtime_error("pop throughput");
+        }
+      };
+
+      return runThroughput(cpu1, cpu2, iters, producer, consumer);
+    },
+    [&] {
+      SPSCQueue<int> q1(BOUNDED_CAPACITY);
+      SPSCQueue<int> q2(BOUNDED_CAPACITY);
+
+      auto producer = [&](int64_t i) {
+        q1.emplace(static_cast<int>(i));
+        int val;
+        while (!q2.try_pop(val)) {}
+      };
+
+      auto consumer = [&] {
+        int val;
+        while(!q1.try_pop(val)) {}
+        q2.emplace(val);
+      };
+
+      return runRTT(cpu1, cpu2, RTT_ITERS, producer, consumer);
+    },
+    [&] {
+      auto pop = [&](SPSCQueue<int>& q, int expected) {
+        int val;
+        while(!q.try_pop(val)) {}
+        if (val != expected) {
+          throw std::runtime_error("cold test");
+        }
+      };
+
+      auto push = [&](SPSCQueue<int>& q, int value) {
+        q.emplace(value);
+      };
+      return runCold(cpu1, cpu2, NUM_PAIRS, COLD_ROUNDS, 
+                     []{return std::make_unique<SPSCQueue<int>>(8);},
+                     pop, push);
+    }
+  });
+
+  benchmarks.push_back({
+    "rigtorp (try_pop)",
+    [&](size_t capacity, int64_t iters) {
+      rigtorp::SPSCQueue<int> q(capacity);
+
+      auto producer = [&](int64_t i) {
+        q.emplace(static_cast<int>(i));
+      };
+
+      auto consumer = [&](int64_t expected) {
+        int val;
+        while (!q.try_pop(val)) {}
+        if (val != expected) {
+          throw std::runtime_error("pop throughput");
+        }
+      };
+
+      return runThroughput(cpu1, cpu2, iters, producer, consumer);
+    },
+    [&] {
+      rigtorp::SPSCQueue<int> q1(BOUNDED_CAPACITY);
+      rigtorp::SPSCQueue<int> q2(BOUNDED_CAPACITY);
+
+      auto producer = [&](int64_t i) {
+        q1.emplace(static_cast<int>(i));
+        int val;
+        while (!q2.try_pop(val)) {}
+      };
+
+      auto consumer = [&] {
+        int val;
+        while(!q1.try_pop(val)) {}
+        q2.emplace(val);
+      };
+
+      return runRTT(cpu1, cpu2, RTT_ITERS, producer, consumer);
+    },
+    [&] {
+      auto pop = [&](rigtorp::SPSCQueue<int>& q, int expected) {
+        int val;
+        while(!q.try_pop(val)) {}
+        if (val != expected) {
+          throw std::runtime_error("cold test");
+        }
       };
 
       auto push = [&](rigtorp::SPSCQueue<int>& q, int value) {

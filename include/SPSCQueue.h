@@ -119,16 +119,10 @@ public:
     return queue + (idx);
   }
 
+  // we rely on the precondition that front() has been called
   void pop() {
     size_t head = head_.load(std::memory_order_relaxed);
     size_t tail = consumer.tail_cache;
-    if (head == tail) {
-      tail = tail_.load(std::memory_order_acquire);
-      consumer.tail_cache = tail;
-      if (head == tail) {
-        return;
-      }
-    }
 
     size_t idx = head & idxMask;
 
@@ -149,20 +143,21 @@ private:
   Allocator allocator_;
   T* queue = nullptr;
   size_t idxMask = 0;
+  static constexpr size_t kFalseSharingRange = 128;
 
-  struct alignas(64) Producer {
-    size_t tail = 0;
+  struct alignas(kFalseSharingRange) Producer {
+    //size_t tail = 0;
     size_t head_cache = 0;
-    size_t capacity = 0;
-    T* queue = nullptr;
+    //size_t capacity = 0;
+    //T* queue = nullptr;
   };
 
-  struct alignas(64) Consumer {
+  struct alignas(kFalseSharingRange) Consumer {
     size_t tail_cache = 0;
   };
 
   Producer producer;
   Consumer consumer;
-  alignas(64) std::atomic<size_t> head_ = 0;
-  alignas(64) std::atomic<size_t> tail_ = 0;
+  alignas(kFalseSharingRange) std::atomic<size_t> head_ = 0;
+  alignas(kFalseSharingRange) std::atomic<size_t> tail_ = 0;
 };
