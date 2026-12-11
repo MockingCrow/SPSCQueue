@@ -68,7 +68,7 @@ int64_t measure_work(int cpu1, int cpu2, Producer&& producer, Consumer&& consume
 
 
 template<typename Producer, typename Consumer>
-int64_t runThroughput(int cpu1, int cpu2, const int iters, Producer&& producer, Consumer&& consumer) {
+int64_t runThroughput(int cpu1, int cpu2, const int64_t iters, Producer&& producer, Consumer&& consumer) {
   auto run = [&] {
     constexpr int64_t prefill = 4096;
     for (int64_t i = 0; i < prefill; i++) {
@@ -79,13 +79,13 @@ int64_t runThroughput(int cpu1, int cpu2, const int iters, Producer&& producer, 
       measure_work(
         cpu1, cpu2,
         [&] {
-          for (int i = 0; i < iters; i++) {
-            consumer(i);
+          for (int i = prefill; i < iters + prefill; i++) {
+            producer(i);
           }
         },
         [&] {
-          for (int i = prefill; i < iters + prefill; i++) {
-            producer(i);
+          for (int i = 0; i < iters; i++) {
+            consumer(i);
           }
         });
 
@@ -96,7 +96,11 @@ int64_t runThroughput(int cpu1, int cpu2, const int iters, Producer&& producer, 
   };
 
   run();
-  return iters / run() / 1'000'000;
+  // run returns ns so to get Ops/s we divide ns by 10^9: iters / (ns / 10^9) == (iters * 10^9) / ns
+  // to convert to Kops/s we divide Ops/s by 1000 (10^3): (iters * 10^9) / (ns * 10^3) == (iters * 10^6) / ns
+  // We use Kops/s instead of Ops/s because iter * 10^9 may overflow int64_t if iters is at 10^10
+  // we avoid doing (iters * 1000) / run() to calculate Mop/s directly because integer division would truncate decimal places
+  return iters * 1'000'000 / run();
 }
 
 template<typename Producer, typename Consumer>
@@ -106,12 +110,12 @@ int64_t runRTT(int cpu1, int cpu2, int64_t iters, Producer&& producer, Consumer&
       cpu1, cpu2,
       [&] {
         for (int i = 0; i < iters; i++) {
-          consumer();
+          producer(i);
         }
       },
       [&] {
         for (int i = 0; i < iters; i++) {
-          producer(i);
+          consumer();
         }
       }
     );
@@ -169,28 +173,10 @@ struct BenchEntry {
   std::vector<int64_t> coldResults;
 };
 
-static void printResults(BenchEntry& entry, int scale, int precision) {
-  std::cout << entry.name << "\n";
-  std::sort(entry.tpBoundedResults.begin(), entry.tpBoundedResults.end());
-  std::sort(entry.tpUnboundedResults.begin(), entry.tpUnboundedResults.end());
-  std::sort(entry.rttResults.begin(), entry.rttResults.end());
-  std::sort(entry.coldResults.begin(), entry.coldResults.end());
-
-  std::vector<int64_t>& res = entry.tpBoundedResults;
-  std::cout << std::setprecision(precision) << "bounded: " << "min=" << res.front() * scale << ", median=" 
-    << res[res.size() / 2] * scale << ", max=" << res.back() * scale << "\n";
-
-  res = entry.tpUnboundedResults;
-  std::cout << std::setprecision(precision) << "unbounded: " << "min=" << res.front() * scale << ", median=" 
-    << res[res.size() / 2] * scale << ", max=" << res.back() * scale << "\n";
-
-  res = entry.rttResults;
-  std::cout << std::setprecision(precision) << "hot latency: " << "min=" << res.front() * scale << ", median=" 
-    << res[res.size() / 2] * scale << ", max=" << res.back() * scale << "\n";
-
-  res = entry.coldResults;
-  std::cout << std::setprecision(precision) << "cold latency: " << "min=" << res.front() * scale << ", median=" 
-    << res[res.size() / 2] * scale << ", max=" << res.back() * scale << "\n";
+static void printResults(std::vector<int64_t>& results, std::string unit, std::string label, double scale = 1.0, int precision = 0) {
+  std::sort(results.begin(), results.end());
+  std::cout << std::fixed << std::setprecision(precision) << label << ": " << "min=" << results.front() * scale << ", median=" 
+    << results[results.size() / 2] * scale << ", max=" << results.back() * scale << " " << unit << "\n";
 }
 
 int main([[maybe_unused]] int argv, [[maybe_unused]] char* argc[]) {
@@ -202,9 +188,9 @@ int main([[maybe_unused]] int argv, [[maybe_unused]] char* argc[]) {
     cpu2 = std::stoi(argc[2]);
   }
 
-  constexpr uint64_t BOUNDED_ITERS = 50'000'000;
-  constexpr uint64_t UNBOUNDED_ITERS = 2'000'000;
-  constexpr uint64_t RTT_ITERS = 2'000'000;
+  constexpr int64_t BOUNDED_ITERS = 50'000'000;
+  constexpr int64_t UNBOUNDED_ITERS = 2'000'000;
+  constexpr int64_t RTT_ITERS = 2'000'000;
   constexpr int COLD_ROUNDS = 4;
   constexpr size_t NUM_PAIRS = 262144;
   size_t BOUNDED_CAPACITY = 1ULL << 16;
@@ -270,39 +256,98 @@ int main([[maybe_unused]] int argv, [[maybe_unused]] char* argc[]) {
     }
   });
 
-  
+  benchmarks.push_back({
+    "rigtorp",
+    [&](size_t capacity, int64_t iters) {
+      rigtorp::SPSCQueue<int> q(capacity);
 
-}
+      auto producer = [&](int64_t i) {
+        q.emplace(static_cast<int>(i));
+      };
 
-template<typename Unit>
-struct Results {
-  Unit median{};
-  Unit minimum{};
-  Unit maximum{};
-};
+      auto consumer = [&](int expected) {
+        int* p;
+        while (!(p = q.front())) {}
+        if (*p != expected) {
+          throw std::runtime_error("pop throughput");
+        }
+        q.pop();
+      };
 
-template<typename Unit>
-std::ostream& operator<<(std::ostream& os, const Results<Unit>& r) {
-  os << "Median:" << r.median << " Minimum:" << r.minimum << " Maximum:" << r.maximum << "\n";
-  return os;
-}
+      return runThroughput(cpu1, cpu2, iters, producer, consumer);
+    },
+    [&] {
+      rigtorp::SPSCQueue<int> q1(BOUNDED_CAPACITY);
+      rigtorp::SPSCQueue<int> q2(BOUNDED_CAPACITY);
 
-template<typename Unit>
-Results<Unit> summarize(std::vector<Unit> samples) {
-  if (samples.empty()) {
-    return {};
+      auto producer = [&](int64_t i) {
+        q1.emplace(i);
+        while (!q2.front()) {}
+        q2.pop();
+      };
+
+      auto consumer = [&] {
+        int* p;
+        while(!(p = q1.front())) {}
+        q2.emplace(*p);
+        q1.pop();
+      };
+
+      return runRTT(cpu1, cpu2, RTT_ITERS, producer, consumer);
+    },
+    [&] {
+      auto pop = [&](rigtorp::SPSCQueue<int>& q, int expected) {
+        int* p;
+        while(!(p = q.front())) {}
+        if (*p != expected) {
+          throw std::runtime_error("cold test");
+        }
+        q.pop();
+      };
+
+      auto push = [&](rigtorp::SPSCQueue<int>& q, int value) {
+        q.emplace(value);
+      };
+      return runCold(cpu1, cpu2, NUM_PAIRS, COLD_ROUNDS, 
+                     []{return std::make_unique<rigtorp::SPSCQueue<int>>(8);},
+                     pop, push);
+    }
+  });
+
+  // Here odd counts up from 1 (1,2,3...), (i + 1) / 2 calculates the number of 2s that fit in the odd idx + 1
+  // Even counts down from n - 1, n - (i / 2) calculates the number of 2s that fit then subtracts from n so idx=2 is n - 1 and idx=4 is n - 2
+  // this creates an array with all unique step sizes (0, 1, 3, 2) +1 +2 +3 -- here 3 + 3 = 6 % 4 = 2
+  const size_t n = benchmarks.size();
+  std::vector<size_t> base_order(n);
+  for (int i = 0; i < n; i++) {
+    if (i == 0) {
+      base_order[i] = 0;
+    }
+    else if (i % 2) {
+      base_order[i] = (i + 1) / 2;
+    }
+    else {
+      base_order[i] = n - (i / 2);
+    }
   }
 
-  // Sort a copy, preserving the original trial order.
-  std::sort(samples.begin(), samples.end());
+  for (size_t r = 0; r < n; r++) {
+    for (size_t i = 0; i < n; i++) {
+      size_t idx = (base_order[i] + r) % n;
+      auto& benchmark = benchmarks[idx];
+      benchmark.tpBoundedResults.push_back(benchmark.runTP(BOUNDED_CAPACITY, BOUNDED_ITERS));
+      benchmark.tpUnboundedResults.push_back(benchmark.runTP(UNBOUNDED_CAPACITY, UNBOUNDED_ITERS));
+      benchmark.rttResults.push_back(benchmark.runRTT());
+      benchmark.coldResults.push_back(benchmark.runCold());
+    }
+  }
 
-  const size_t n = samples.size();
-
-  const Unit median =
-      n % 2 != 0
-          ? samples[n / 2]
-          : samples[n / 2 - 1] + (samples[n / 2] - samples[n / 2 - 1]) / 2.0;
-
-  return {median, samples.front(), samples.back()};
+  for (auto& entry : benchmarks) {
+    std::cout << entry.name << ": \n";
+    printResults(entry.tpBoundedResults, "Mops/s", "  bounded", 1e-3, 1);
+    printResults(entry.tpUnboundedResults, "Mops/s", "  unbounded", 1e-3, 1);
+    printResults(entry.rttResults, "ns", "  rtt");
+    printResults(entry.coldResults, "ns", "  cold");
+    std::cout << "\n";
+  }
 }
-
